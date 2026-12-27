@@ -1,10 +1,22 @@
-//! Module 1: Deadband — the spectral gap as a region of inaction.
+//! Module 1: Deadband — a region of inaction built from an eigenvalue gap.
+//!
+//! Terminology, stated plainly: [`spectral_deadband`] uses the *largest
+//! gap between consecutive sorted eigenvalues*. That is this crate's
+//! definition, and it is **not** the standard spectral gap of spectral
+//! graph theory, which for a graph Laplacian is λ₂ − λ₁ (equivalently
+//! the smallest non-zero eigenvalue). The analogy to a thermostat's
+//! deadband is a modelling choice, not a theorem: both are intervals
+//! inside which no action is taken. Nothing in this module proves a
+//! physical thermostat computes eigenvalues.
 
 /// Action decided by the thermostat metaphor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
+    /// Below the band: act in the "heat" direction.
     Heat,
+    /// Above the band: act in the "cool" direction.
     Cool,
+    /// No action. Never returned by `evaluate` (which uses `None`).
     Off,
 }
 
@@ -15,13 +27,17 @@ pub enum Action {
 /// In algorithmic terms: the tolerance where no action is needed.
 #[derive(Debug, Clone, Copy)]
 pub struct Deadband {
+    /// Lower edge of the band (inclusive).
     pub lower: f64,
+    /// Upper edge of the band (inclusive).
     pub upper: f64,
     /// Physical analog: how much force needed to escape the band.
     pub gravity: f64,
 }
 
 impl Deadband {
+    /// Create a deadband centered at `center` with the given `width`;
+    /// `gravity` defaults to the width.
     pub fn new(center: f64, width: f64) -> Self {
         let half = width / 2.0;
         Deadband {
@@ -31,6 +47,7 @@ impl Deadband {
         }
     }
 
+    /// Set the `gravity` field (builder style).
     pub fn with_gravity(mut self, gravity: f64) -> Self {
         self.gravity = gravity;
         self
@@ -53,7 +70,9 @@ impl Deadband {
 
     /// Deadband ratio: width / range = spectral gap analog.
     pub fn deadband_ratio(&self, range: f64) -> f64 {
-        if range.abs() < 1e-15 { return 0.0; }
+        if range.abs() < 1e-15 {
+            return 0.0;
+        }
         self.width() / range
     }
 

@@ -1,7 +1,17 @@
-//! Module 4: AnalogDial — physical deadband from gravity.
+//! Module 4: AnalogDial — a dial that settles toward a setpoint.
 //!
-//! A dial physically stores analog data. The position is continuous.
-//! The deadband comes from gravity/friction. This IS analog spectral computation.
+//! A single dial is a constant-force integrator with damping and a
+//! deadband: outside the band it accelerates toward the setpoint, inside
+//! it only decays. That dynamics is proved by its settling tests.
+//!
+//! What a dial bank is *not*: an eigenvector solver. Earlier versions
+//! claimed settled dial positions "approximate the eigenvector" of the
+//! coupling matrix. Measured in 0.2.0 that is false in general — all
+//! dials share one setpoint, so the settled vector is near-constant,
+//! and a near-constant vector is an eigenvector only for matrices where
+//! the all-ones vector is one (e.g. regular graphs). [`DialBank::eigen_residual`]
+//! makes the distinction checkable: the Rayleigh quotient is an
+//! eigenvalue estimate only when the residual ‖Ax − λx‖ is near zero.
 
 /// A single analog dial that settles under gravity toward a setpoint.
 ///
@@ -25,6 +35,8 @@ pub struct AnalogDial {
 }
 
 impl AnalogDial {
+    /// Create a dial targeting `setpoint`, starting outside the band at
+    /// `setpoint + 3 * deadband`, with friction 0.1.
     pub fn new(setpoint: f64, deadband: f64, gravity: f64) -> Self {
         AnalogDial {
             position: setpoint + deadband * 3.0, // start outside deadband
@@ -91,6 +103,7 @@ impl AnalogDial {
 /// approximate the eigenvector. The equilibrium pattern IS the eigenvector.
 #[derive(Debug, Clone)]
 pub struct DialBank {
+    /// The dials in the bank.
     pub dials: Vec<AnalogDial>,
     /// Coupling matrix: coupling[i][j] = influence of dial j on dial i.
     pub coupling: Vec<Vec<f64>>,
@@ -98,12 +111,16 @@ pub struct DialBank {
 
 impl DialBank {
     /// Create a bank of dials all targeting the same setpoint, with a coupling matrix.
+    ///
+    /// Before 0.2.0 each dial secretly received a *different* setpoint
+    /// (`setpoint + (i+1)·2·deadband`), so a "settled" bank held dials at
+    /// different values by construction. Now every dial shares `setpoint`;
+    /// only the initial positions are offset, to break symmetry.
     pub fn new(setpoint: f64, deadband: f64, gravity: f64, coupling: Vec<Vec<f64>>) -> Self {
         let n = coupling.len();
         let dials = (0..n)
             .map(|i| {
-                // Offset each dial's initial position by index to break symmetry
-                AnalogDial::new(setpoint + (i as f64 + 1.0) * deadband * 2.0, deadband, gravity)
+                AnalogDial::new(setpoint, deadband, gravity)
                     .at_position(setpoint + (i as f64 + 1.0) * deadband * 2.0)
             })
             .collect();
@@ -148,7 +165,9 @@ impl DialBank {
     /// where x is the dial position vector and A is the coupling matrix.
     pub fn eigenvalue_estimate(&self) -> f64 {
         let n = self.dials.len();
-        if n == 0 { return 0.0; }
+        if n == 0 {
+            return 0.0;
+        }
 
         let positions: Vec<f64> = self.dials.iter().map(|d| d.position).collect();
         let mut ax = vec![0.0; n];
@@ -163,7 +182,40 @@ impl DialBank {
         let xtx: f64 = positions.iter().map(|x| x * x).sum();
         let xtax: f64 = positions.iter().zip(ax.iter()).map(|(x, ax)| x * ax).sum();
 
-        if xtx.abs() < 1e-15 { 0.0 } else { xtax / xtx }
+        if xtx.abs() < 1e-15 {
+            0.0
+        } else {
+            xtax / xtx
+        }
+    }
+
+    /// Residual ‖A·x − λ·x‖₂ for x = dial positions and λ =
+    /// [`DialBank::eigenvalue_estimate`]. The quotient is an eigenvalue
+    /// of the coupling matrix (with x as eigenvector) only if this is
+    /// near zero. Measured 0.2.0: path graph P_3 gives a residual of
+    /// several units (not an eigenvector); the identity and complete
+    /// graphs give ≈ 0 (the all-ones direction is an eigenvector there).
+    pub fn eigen_residual(&self) -> f64 {
+        let n = self.dials.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let lam = self.eigenvalue_estimate();
+        let positions: Vec<f64> = self.dials.iter().map(|d| d.position).collect();
+        let mut sum = 0.0;
+        for i in 0..n {
+            let axi: f64 = (0..n)
+                .map(|j| {
+                    if j < self.coupling[i].len() {
+                        self.coupling[i][j] * positions[j]
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            sum += (axi - lam * positions[i]).powi(2);
+        }
+        sum.sqrt()
     }
 
     /// Check if all dials are settled.
@@ -186,7 +238,12 @@ mod tests {
             dial.settle(0.01);
         }
 
-        assert!(dial.is_settled(), "Dial should be settled. Position: {}, Error: {}", dial.position, dial.error());
+        assert!(
+            dial.is_settled(),
+            "Dial should be settled. Position: {}, Error: {}",
+            dial.position,
+            dial.error()
+        );
         assert!(dial.error() <= 0.1 + 1e-6);
     }
 
@@ -217,26 +274,72 @@ mod tests {
         let mut bank = DialBank::new(5.0, 0.5, 1.0, coupling);
         let positions = bank.settle_all(0.01, 10000);
 
-        // All dials should have settled
+        // All dials share setpoint 5.0 and must settle inside the deadband.
+        assert!(bank.all_settled());
         for (i, &pos) in positions.iter().enumerate() {
             let err = (pos - 5.0).abs();
-            assert!(err < 5.0, "Dial {} position {} too far from setpoint", i, pos);
+            assert!(
+                err <= 0.5,
+                "Dial {} position {} outside deadband of setpoint",
+                i,
+                pos
+            );
         }
+    }
+
+    #[test]
+    fn test_dialbank_settled_vector_is_not_eigenvector_for_path_graph() {
+        // Withdrawn claim, kept as a regression test: for P_3 the settled
+        // (near-constant) vector is NOT an eigenvector of the adjacency
+        // matrix — residual is large, and the Rayleigh quotient (≈4/3 for
+        // exactly-constant x) is none of P_3's eigenvalues {−√2, 0, √2}.
+        let coupling = vec![
+            vec![0.0, 1.0, 0.0],
+            vec![1.0, 0.0, 1.0],
+            vec![0.0, 1.0, 0.0],
+        ];
+        let mut bank = DialBank::new(5.0, 0.5, 1.0, coupling);
+        bank.settle_all(0.01, 10000);
+        assert!(
+            bank.eigen_residual() > 1.0,
+            "residual {}",
+            bank.eigen_residual()
+        );
+    }
+
+    #[test]
+    fn test_dialbank_residual_small_when_all_ones_is_eigenvector() {
+        // Complete graph K_3: all-ones IS an eigenvector (λ = 2), so a
+        // near-constant settled vector gives residual ≈ 0 and λ ≈ 2.
+        let coupling = vec![
+            vec![0.0, 1.0, 1.0],
+            vec![1.0, 0.0, 1.0],
+            vec![1.0, 1.0, 0.0],
+        ];
+        let mut bank = DialBank::new(5.0, 0.5, 1.0, coupling);
+        bank.settle_all(0.01, 10000);
+        assert!(
+            bank.eigen_residual() < 0.5,
+            "residual {}",
+            bank.eigen_residual()
+        );
+        assert!((bank.eigenvalue_estimate() - 2.0).abs() < 0.2);
     }
 
     #[test]
     fn test_dialbank_eigenvalue_estimate() {
         // Identity coupling: eigenvalue = 1
-        let coupling = vec![
-            vec![1.0, 0.0],
-            vec![0.0, 1.0],
-        ];
+        let coupling = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
 
         let mut bank = DialBank::new(3.0, 0.1, 2.0, coupling);
         bank.settle_all(0.01, 5000);
 
         let est = bank.eigenvalue_estimate();
         // For identity matrix, eigenvalue should be close to 1
-        assert!(est.is_finite(), "Eigenvalue estimate should be finite, got {}", est);
+        assert!(
+            est.is_finite(),
+            "Eigenvalue estimate should be finite, got {}",
+            est
+        );
     }
 }
